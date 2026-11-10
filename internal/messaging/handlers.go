@@ -3,6 +3,7 @@ package messaging
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/gorilla/websocket"
 	"seven.com/sockets/pkg/auth"
@@ -50,8 +52,9 @@ func OpenWS(ctx *gin.Context) {
 	errChan := make(chan *Msg, 256)
 
 	// Register client in the global WS connection hub
-	WSHub.Register(authCtx.ID, msgChan, errChan)
-	defer WSHub.Unregister(authCtx.ID) // Clean up on disconnect
+	acctID := authCtx.Account.Id.String()
+	WSHub.Register(acctID, msgChan, errChan)
+	defer WSHub.Unregister(acctID) // Clean up on disconnect
 
 	// Create a local context/cancel to coordinate clean shutdown between reader and writer
 	writeCtx, cancel := context.WithCancel(context.Background())
@@ -122,7 +125,7 @@ func OpenWS(ctx *gin.Context) {
 		if len(payload.Attachments) > 0 {
 			// QUEUE: Object Storage
 			err = rmq.PubEvent("", "", rmq.Event{
-				AcctID:    authCtx.Account.Id.String(),
+				AcctID:    acctID,
 				Type:      "OBJ_STORE",
 				Payload:   payload,
 				Timestamp: time.Now().Unix(),
@@ -137,7 +140,7 @@ func OpenWS(ctx *gin.Context) {
 
 			// QUEUE: Msg Persistence
 			err = rmq.PubEvent(env.RmqMsgXName, env.RmqMsgRoutingKey, rmq.Event{
-				AcctID:    authCtx.Account.Id.String(),
+				AcctID:    acctID,
 				Type:      "MSG_CREATE",
 				Payload:   payload,
 				Timestamp: time.Now().Unix(),
@@ -182,7 +185,25 @@ func PersistMsg(event *rmq.Event) error {
 
 			_, err = collection.InsertOne(ctx, payload)
 			if err != nil {
-				return fmt.Errorf("[%s] Failed to persist message to DB: %w", handler, err)
+				// Check if it's a MongoDB duplicate key error (Code 11000)
+				var mongoErr mongo.WriteException
+				if errors.As(err, &mongoErr) {
+					dup := false
+					for _, eo := range mongoErr.WriteErrors {
+						if eo.Code == 11000 {
+							// It's a duplicate! The message was already persisted.
+							// Log it as info, NOT an error, and return nil so RabbitMQ ACKs the message.
+							log.Printf("[%s] Duplicate message detected (msg_id: %s). Treating as idempotent success.", handler, payload.MsgID)
+							dup = true
+							break
+						}
+					}
+					if !dup{
+						return fmt.Errorf("[%s] MongoErr: Failed to persist message to DB: %w", handler, err)
+					}
+				} else {
+					return fmt.Errorf("[%s] Failed to persist message to DB: %w", handler, err)
+				}
 			}
 
 			log.Printf("[%s] Successfully persisted message to DB", handler)
@@ -259,6 +280,7 @@ func NotifySender(event *rmq.Event) error {
 			log.Printf("[%s] User offline. Message status update to client will occur upon reconnection", handler)
 		}
 
+		log.Printf("[%s] Sender notified of %s event", handler, event.Type)
 		return nil
 	default:
 		return fmt.Errorf("[%s] Invalid event type for Message persistence: %s", handler, event.Type)
