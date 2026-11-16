@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/gorilla/websocket"
@@ -126,7 +127,7 @@ func OpenWS(ctx *gin.Context) {
 			// QUEUE: Object Storage
 			err = rmq.PubEvent("", "", rmq.Event{
 				AcctID:    acctID,
-				Type:      "OBJ_STORE",
+				Type:      rmq.TypeStoreObj,
 				Payload:   payload,
 				Timestamp: time.Now().Unix(),
 			})
@@ -141,7 +142,7 @@ func OpenWS(ctx *gin.Context) {
 			// QUEUE: Msg Persistence
 			err = rmq.PubEvent(env.RmqMsgXName, env.RmqMsgRoutingKey, rmq.Event{
 				AcctID:    acctID,
-				Type:      "MSG_CREATE",
+				Type:      rmq.TypeCreateMsg,
 				Payload:   payload,
 				Timestamp: time.Now().Unix(),
 			})
@@ -168,54 +169,78 @@ func PersistMsg(event *rmq.Event) error {
 	}
 
 	switch event.Type {
-	case "MSG_CREATE":
+	case rmq.TypeCreateMsg:
 		{
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
 			payload, err := castMsgPayload(event.Payload)
 			if err != nil {
 				return fmt.Errorf("[%s] Invalid Message Payload %v", handler, event)
 			}
 
-			payload.Status = "CREATED"
-			payload.PersistedAt = time.Now().UTC()
-
 			collection := mongodb.DB.Collection("messages")
 
-			_, err = collection.InsertOne(ctx, payload)
-			if err != nil {
-				// Check if it's a MongoDB duplicate key error (Code 11000)
-				var mongoErr mongo.WriteException
-				if errors.As(err, &mongoErr) {
-					dup := false
-					for _, eo := range mongoErr.WriteErrors {
-						if eo.Code == 11000 {
-							// It's a duplicate! The message was already persisted.
-							// Log it as info, NOT an error, and return nil so RabbitMQ ACKs the message.
-							log.Printf("[%s] Duplicate message detected (msg_id: %s). Treating as idempotent success.", handler, payload.MsgID)
-							dup = true
-							break
-						}
-					}
-					if !dup{
-						return fmt.Errorf("[%s] MongoErr: Failed to persist message to DB: %w", handler, err)
-					}
-				} else {
-					return fmt.Errorf("[%s] Failed to persist message to DB: %w", handler, err)
-				}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			// FAST-PATH IDEMPOTENCY CHECK:
+			// Check if the message already exists BEFORE starting a transaction.
+			var existing map[string]any
+			err = collection.FindOne(ctx, bson.M{"_id": payload.MsgID}).Decode(&existing)
+			if err == nil {
+				// If FindOne successfully decodes a document, it's already persisted!
+				log.Printf("[%s] Duplicate message detected (msg_id: %s). Treating as idempotent success.", handler, payload.MsgID)
+				return nil
+			} else if !errors.Is(err, mongo.ErrNoDocuments) {
+				// If it's a real database error (not just "document not found"), return it
+				return fmt.Errorf("[%s] Failed to check for existing message: %w", handler, err)
 			}
 
-			log.Printf("[%s] Successfully persisted message to DB", handler)
+			//	MONGODB TRANSACTIONAL SESSION
+			session, err := mongodb.Client.StartSession()
+			if err != nil {
+				return fmt.Errorf("[%s] Failed to start mongo session: %w", handler, err)
+			}
+			defer session.EndSession(ctx)
 
-			// QUEUE: Message Status
-			err = rmq.PubEvent(env.RmqStatusXName, env.RmqStatusRoutingKey, rmq.Event{
-				AcctID:    event.AcctID,
-				Type:      "MSG_CREATED",
-				Payload:   payload,
-				Timestamp: time.Now().Unix(),
+			_, err = session.WithTransaction(ctx, func(sessCtx context.Context) (any, error) {
+				payload.Status = StatusCreated
+				payload.PersistedAt = time.Now().UTC()
+
+				_, err = collection.InsertOne(sessCtx, payload)
+				if err != nil {
+					return nil, fmt.Errorf("[%s] Failed to persist message to DB: %w", handler, err)
+				}
+
+				log.Printf("[%s] Successfully persisted message to DB", handler)
+
+				//Persist in Outbox
+				collection = mongodb.DB.Collection(env.MSG_OUTBOX_COLL_NAME)
+				_, err = collection.InsertOne(sessCtx, rmq.Event{
+					AcctID: event.AcctID,
+					Type:   rmq.TypeMsgCreated,
+					Payload: map[string]any{
+						"msg_id":     payload.MsgID.String(),
+						"to":      payload.To.String(),
+						"content": payload.Content,
+						"status":  payload.Status,
+						"sent_at": payload.SentAt,
+						"persisted_at": payload.PersistedAt,
+					},
+					Timestamp: time.Now().Unix(),
+				})
+
+				if err != nil {
+					return nil, fmt.Errorf("[%s] Failed to persist message event to outbox in DB: %w", handler, err)
+				}
+
+				log.Printf("[%s] Successfully persisted message event to outbox in DB", handler)
+				return nil, nil
 			})
 
+			if err != nil {
+				return fmt.Errorf("[%s] Msg Persist transaction failed (rolled back): %w", handler, err)
+			}
+
+			log.Printf("[%s] Successfully persisted message and outbox event atomically", handler)
 			return nil
 		}
 	default:
@@ -252,7 +277,7 @@ func NotifySender(event *rmq.Event) error {
 	const handler = "notify-sender-handler"
 
 	switch event.Type {
-	case "MSG_CREATED":
+	case rmq.TypeMsgCreated:
 
 		msgPyld, err := castMsgPayload(event.Payload)
 		if err != nil {

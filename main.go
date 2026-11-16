@@ -115,6 +115,13 @@ func main() {
 		}
 	}()
 
+	// Create and start the outbox relays
+	workerCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	msgOutboxRelay := messaging.NewOutboxRelay(env.MSG_OUTBOX_COLL_NAME, 100*time.Millisecond, 50)
+	go msgOutboxRelay.Start(workerCtx, env.RmqStatusXName, env.RmqStatusRoutingKey)
+
 	//Init Gin Router
 	router := gin.Default()
 

@@ -176,8 +176,12 @@ func InitEnv() {
 	if mongoport == "" {
 		mongoport = "27017"
 	}
+	mongorsname := os.Getenv("MONGO_RS_NAME")
+	if mongorsname == "" {
+		mongorsname = "rs0"
+	}
 	if MongoDbName == "" {
 		MongoDbName = "sockets-db-mongodb"
 	}
-	MongoUrl = fmt.Sprintf("mongodb://%s:%s@%s:%s/?authSource=admin", mongouser, mongopass, mongohost, mongoport)
+	MongoUrl = fmt.Sprintf("mongodb://%s:%s/", mongohost, mongoport)
 }
