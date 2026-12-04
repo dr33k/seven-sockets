@@ -59,6 +59,10 @@ func OpenWS(ctx *gin.Context) {
 	WSHub.Register(acctID, msgChan, errChan)
 	defer WSHub.Unregister(acctID) // Clean up on disconnect
 
+	// Create a local context/cancel to coordinate clean shutdown between reader and writer routines
+	writeCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	//3. Fetch undelivered messages for this recipient upon connection
 	go func() {
 		const handler = "ws-delivery-sync"
@@ -73,13 +77,43 @@ func OpenWS(ctx *gin.Context) {
 
 		log.Printf("[%s] Found %d undelivered messages for %s", handler, len(pendingMsgs), acctID)
 
-		// Next: push each message to msgChan / mark DELIVERED (Step 2) and send status update (Step 3)
-		_ = pendingMsgs
-	}()
+		// Mark send each msg to the mssgChan and mark DELIVERED afterwards
+		for _, m := range pendingMsgs {
+			if writeCtx.Err() != nil {
+				log.Printf("[%s] Connection closed before finishing delivery sync for %s", handler, acctID)
+				return
+			}
 
-	// Create a local context/cancel to coordinate clean shutdown between reader and writer
-	writeCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+			rawBytes, err := json.Marshal(m)
+			if err != nil {
+				log.Printf("[%s] Failed to marshal pending msg %s: %v", handler, m.MsgID, err)
+				continue
+			}
+
+			select {
+				case <-writeCtx.Done():
+					log.Printf("[%s] Failed to mark msg %s delivered: %v", handler, m.MsgID, err)
+					return
+				case msgChan <- &Msg{Typ: websocket.TextMessage, Bytes: rawBytes}:
+
+			}
+
+			m.Status = StatusDelivered
+			updated, err := markMsgDelivered(syncCtx, m.MsgID)
+			if err != nil {
+				log.Printf("[%s] Failed to update status for msg %s: %v", handler, m.MsgID, err)
+				continue
+			}
+
+			if !updated {
+				// Already marked DELIVERED by another concurrent sync/process
+				continue
+			}
+
+			// Next: push message/status to recipient & notify sender (Step 3)
+			_ = m
+		}
+	}()
 
 	//4. WS Write loop in spawned goroutine
 	go func() {
@@ -183,7 +217,6 @@ func OpenWS(ctx *gin.Context) {
 
 //-----------CREATE MSG-----------------
 
-
 func PersistMsg(event *rmq.Event) error {
 	const handler = "persist-msg-handler"
 
@@ -241,11 +274,11 @@ func PersistMsg(event *rmq.Event) error {
 					AcctID: event.AcctID,
 					Type:   rmq.TypeMsgCreated,
 					Payload: map[string]any{
-						"msg_id":     payload.MsgID.String(),
-						"to":      payload.To.String(),
-						"content": payload.Content,
-						"status":  payload.Status,
-						"sent_at": payload.SentAt,
+						"msg_id":       payload.MsgID.String(),
+						"to":           payload.To.String(),
+						"content":      payload.Content,
+						"status":       payload.Status,
+						"sent_at":      payload.SentAt,
 						"persisted_at": payload.PersistedAt,
 					},
 					Timestamp: time.Now().Unix(),
@@ -335,7 +368,6 @@ func NotifySender(event *rmq.Event) error {
 	}
 }
 
-
 //-----------DELIVER MSG-----------------
 
 func fetchPendingDeliveries(handler string, ctx context.Context, recipientID uuid.UUID) ([]MsgPayload, error) {
@@ -360,8 +392,31 @@ func fetchPendingDeliveries(handler string, ctx context.Context, recipientID uui
 
 	var pending []MsgPayload
 	if err := cursor.All(ctx, &pending); err != nil {
-		return nil, fmt.Errorf("[%s] failed to decode pending messages: %w",handler, err)
+		return nil, fmt.Errorf("[%s] failed to decode pending messages: %w", handler, err)
 	}
 
 	return pending, nil
+}
+
+func markMsgDelivered(ctx context.Context, msgID uuid.UUID) (bool, error) {
+	collection := mongodb.DB.Collection("messages")
+
+	filter := bson.M{
+		"msg_id": msgID,
+		"status": StatusCreated,
+	}
+
+	update := bson.M{
+		"$set": bson.M{
+			"status":       StatusDelivered,
+			"delivered_at": time.Now().UTC(),
+		},
+	}
+
+	res, err := collection.UpdateOne(ctx, filter, update)
+	if err != nil {
+		return false, fmt.Errorf("failed to mark message %s as delivered: %w", msgID, err)
+	}
+
+	return res.MatchedCount > 0, nil
 }

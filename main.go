@@ -52,6 +52,9 @@ func main() {
 	if err != nil {
 		log.Fatalln(err.Error())
 	}
+	if err := messaging.EnsureMsgIndexes(); err != nil {
+	log.Fatalf("Index initialization failed: %v", err)
+}
 
 	// Defer graceful shutdown for mongo
 	defer func() {

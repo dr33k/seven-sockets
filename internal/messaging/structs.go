@@ -2,8 +2,7 @@ package messaging
 
 import (
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 type Msg struct {
