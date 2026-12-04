@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/gorilla/websocket"
 	"seven.com/sockets/pkg/auth"
@@ -52,16 +54,34 @@ func OpenWS(ctx *gin.Context) {
 	msgChan := make(chan *Msg, 256)
 	errChan := make(chan *Msg, 256)
 
-	// Register client in the global WS connection hub
+	//2. Register client in the global WS connection hub
 	acctID := authCtx.Account.Id.String()
 	WSHub.Register(acctID, msgChan, errChan)
 	defer WSHub.Unregister(acctID) // Clean up on disconnect
+
+	//3. Fetch undelivered messages for this recipient upon connection
+	go func() {
+		const handler = "ws-delivery-sync"
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer syncCancel()
+
+		pendingMsgs, err := fetchPendingDeliveries(handler, syncCtx, authCtx.Account.Id)
+		if err != nil {
+			log.Printf("[%s] Failed to fetch pending deliveries for %s: %v", handler, acctID, err)
+			return
+		}
+
+		log.Printf("[%s] Found %d undelivered messages for %s", handler, len(pendingMsgs), acctID)
+
+		// Next: push each message to msgChan / mark DELIVERED (Step 2) and send status update (Step 3)
+		_ = pendingMsgs
+	}()
 
 	// Create a local context/cancel to coordinate clean shutdown between reader and writer
 	writeCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	//2. Write loop in spawned goroutine
+	//4. WS Write loop in spawned goroutine
 	go func() {
 		const worker = "ws-writer"
 		for {
@@ -97,7 +117,7 @@ func OpenWS(ctx *gin.Context) {
 		}
 	}()
 
-	//3. Read Loop in handler
+	//5. WS Read Loop in handler
 	for {
 		//Read message from client
 		msgTyp, msgBytes, err := conn.ReadMessage()
@@ -160,6 +180,9 @@ func OpenWS(ctx *gin.Context) {
 	//Cancel writer context
 	cancel()
 }
+
+//-----------CREATE MSG-----------------
+
 
 func PersistMsg(event *rmq.Event) error {
 	const handler = "persist-msg-handler"
@@ -310,4 +333,35 @@ func NotifySender(event *rmq.Event) error {
 	default:
 		return fmt.Errorf("[%s] Invalid event type for Message persistence: %s", handler, event.Type)
 	}
+}
+
+
+//-----------DELIVER MSG-----------------
+
+func fetchPendingDeliveries(handler string, ctx context.Context, recipientID uuid.UUID) ([]MsgPayload, error) {
+	if mongodb.DB == nil {
+		return nil, fmt.Errorf("[%s] uninitialized Mongo DB Pool", handler)
+	}
+
+	collection := mongodb.DB.Collection("messages")
+
+	filter := bson.M{
+		"to":     recipientID,
+		"status": StatusCreated,
+	}
+
+	opts := options.Find().SetSort(bson.D{{Key: "sent_at", Value: 1}})
+
+	cursor, err := collection.Find(ctx, filter, opts)
+	if err != nil {
+		return nil, fmt.Errorf("[%s] failed to query pending messages: %w", handler, err)
+	}
+	defer cursor.Close(ctx)
+
+	var pending []MsgPayload
+	if err := cursor.All(ctx, &pending); err != nil {
+		return nil, fmt.Errorf("[%s] failed to decode pending messages: %w",handler, err)
+	}
+
+	return pending, nil
 }
