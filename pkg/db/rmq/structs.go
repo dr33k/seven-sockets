@@ -26,5 +26,6 @@ const(
 	TypeCreateMsg EventType = "CREATE_MSG"
 	TypeStoreObj EventType = "STORE_OBJ"
 	TypeMsgCreated EventType = "MSG_CREATED"
+	TypeMsgDelivered EventType = "MSG_DELIVERED"
 
 )

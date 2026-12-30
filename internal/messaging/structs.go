@@ -27,6 +27,7 @@ const(
 
 type MsgPayload struct {
 	MsgID   uuid.UUID `json:"msg_id" bson:"msg_id" validate:"required"`
+	From      uuid.UUID `json:"from" bson:"from"`
 	To      uuid.UUID `json:"to" bson:"to" validate:"required"`
 	Content string    `json:"content" bson:"content" validate:"required"`
 	Status PayloadStatus	  `json:"status" bson:"status"`

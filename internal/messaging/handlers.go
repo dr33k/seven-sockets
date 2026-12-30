@@ -90,16 +90,18 @@ func OpenWS(ctx *gin.Context) {
 				continue
 			}
 
+			// 1. Push message to connected recipient
 			select {
-				case <-writeCtx.Done():
-					log.Printf("[%s] Failed to mark msg %s delivered: %v", handler, m.MsgID, err)
-					return
-				case msgChan <- &Msg{Typ: websocket.TextMessage, Bytes: rawBytes}:
+			case <-writeCtx.Done():
+				log.Printf("[%s] Failed to mark msg %s delivered: %v", handler, m.MsgID, err)
+				return
+			case msgChan <- &Msg{Typ: websocket.TextMessage, Bytes: rawBytes}:
 
 			}
 
+			// 2. Mark DELIVERED in DB after queuing for the active connection
 			m.Status = StatusDelivered
-			updated, err := markMsgDelivered(syncCtx, m.MsgID)
+			updated, err := markMsgDelivered(syncCtx, m)
 			if err != nil {
 				log.Printf("[%s] Failed to update status for msg %s: %v", handler, m.MsgID, err)
 				continue
@@ -251,13 +253,8 @@ func PersistMsg(event *rmq.Event) error {
 			}
 
 			//	MONGODB TRANSACTIONAL SESSION
-			session, err := mongodb.Client.StartSession()
-			if err != nil {
-				return fmt.Errorf("[%s] Failed to start mongo session: %w", handler, err)
-			}
-			defer session.EndSession(ctx)
-
-			_, err = session.WithTransaction(ctx, func(sessCtx context.Context) (any, error) {
+			_, err = mongodb.Txn(ctx, func(sessCtx context.Context) (any, error) {
+				payload.From, _ = uuid.Parse(event.AcctID)
 				payload.Status = StatusCreated
 				payload.PersistedAt = time.Now().UTC()
 
@@ -275,6 +272,7 @@ func PersistMsg(event *rmq.Event) error {
 					Type:   rmq.TypeMsgCreated,
 					Payload: map[string]any{
 						"msg_id":       payload.MsgID.String(),
+						"from":         payload.From.String(),
 						"to":           payload.To.String(),
 						"content":      payload.Content,
 						"status":       payload.Status,
@@ -285,18 +283,16 @@ func PersistMsg(event *rmq.Event) error {
 				})
 
 				if err != nil {
-					return nil, fmt.Errorf("[%s] Failed to persist message event to outbox in DB: %w", handler, err)
+					return nil, fmt.Errorf("[%s] Failed to persist %s message event to outbox in DB: %w", handler, rmq.TypeMsgCreated, err)
 				}
 
-				log.Printf("[%s] Successfully persisted message event to outbox in DB", handler)
+				log.Printf("[%s] Successfully persisted %s message event to outbox in DB", handler, rmq.TypeMsgCreated)
 				return nil, nil
 			})
 
 			if err != nil {
-				return fmt.Errorf("[%s] Msg Persist transaction failed (rolled back): %w", handler, err)
+				return err
 			}
-
-			log.Printf("[%s] Successfully persisted message and outbox event atomically", handler)
 			return nil
 		}
 	default:
@@ -333,7 +329,7 @@ func NotifySender(event *rmq.Event) error {
 	const handler = "notify-sender-handler"
 
 	switch event.Type {
-	case rmq.TypeMsgCreated:
+	case rmq.TypeMsgCreated, rmq.TypeMsgDelivered:
 
 		msgPyld, err := castMsgPayload(event.Payload)
 		if err != nil {
@@ -398,11 +394,12 @@ func fetchPendingDeliveries(handler string, ctx context.Context, recipientID uui
 	return pending, nil
 }
 
-func markMsgDelivered(ctx context.Context, msgID uuid.UUID) (bool, error) {
-	collection := mongodb.DB.Collection("messages")
+func markMsgDelivered(ctx context.Context, msg MsgPayload) (bool, error) {
+	const handler = "msg-delivered-handler"
+	msgCollection := mongodb.DB.Collection("messages")
 
 	filter := bson.M{
-		"msg_id": msgID,
+		"msg_id": msg.MsgID,
 		"status": StatusCreated,
 	}
 
@@ -413,9 +410,45 @@ func markMsgDelivered(ctx context.Context, msgID uuid.UUID) (bool, error) {
 		},
 	}
 
-	res, err := collection.UpdateOne(ctx, filter, update)
+	//	MONGODB TRANSACTIONAL SESSION
+	resAny, err := mongodb.Txn(ctx, func(sessCtx context.Context) (any, error) {
+		res, err := msgCollection.UpdateOne(sessCtx, filter, update)
+		if err != nil {
+			return false, fmt.Errorf("failed to mark message %s as delivered: %w", msg.MsgID, err)
+		}
+
+		//Persist in Outbox
+		msgOutboxCollection := mongodb.DB.Collection(env.MSG_OUTBOX_COLL_NAME)
+		_, err = msgOutboxCollection.InsertOne(sessCtx, rmq.Event{
+			AcctID: msg.From.String(),
+			Type:   rmq.TypeMsgDelivered,
+			Payload: map[string]any{
+				"msg_id":       msg.MsgID.String(),
+				"from":         msg.From.String(),
+				"to":           msg.To.String(),
+				"content":      msg.Content,
+				"status":       StatusDelivered,
+				"sent_at":      msg.SentAt,
+				"persisted_at": msg.PersistedAt,
+			},
+			Timestamp: time.Now().Unix(),
+		})
+
+		if err != nil {
+			return nil, fmt.Errorf("[%s] Failed to persist %s message event to outbox in DB: %w", handler, rmq.TypeMsgDelivered, err)
+		}
+
+		log.Printf("[%s] Successfully persisted %s message event to outbox in DB", handler, rmq.TypeMsgDelivered)
+		return res, nil
+	})
+
 	if err != nil {
-		return false, fmt.Errorf("failed to mark message %s as delivered: %w", msgID, err)
+		return false, err
+	}
+
+	res, ok := resAny.(*mongo.UpdateResult)
+	if !ok || res == nil {
+		return false, fmt.Errorf("unexpected transaction result for message %s", msg.MsgID)
 	}
 
 	return res.MatchedCount > 0, nil
